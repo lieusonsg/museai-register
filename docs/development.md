@@ -271,3 +271,187 @@ Implementation pushed to origin/main as
 GitHub Actions run `43744759300` passed all steps for that implementation,
 including Linux loopback chains and Chromium UI tests:
 https://github.com/HoshinoAz/museai-register/actions/runs/43744759300
+
+## 2026-12-05: live-validated protocol parity (mobile profiles, 307 bootstrap, mount restart)
+
+Two real end-to-end registrations succeeded on 2026-12-05 (Gmail mailboxes,
+iprocket Japan residential exit, chrome131_android preset): account created,
+activate/accept-tos verified, own invite codes minted and one external code
+redeemed (`waitlistStatus: admitted`). Both runs are the evidence base for the
+changes below; the pinned upstream submodule is untouched (wrapper overrides
+only, per the standalone-pinning rule).
+
+- `activate_session` (app/protocol.py): follows 301/302/303/307/308; 307/308
+  keep the method and body per RFC 7231. Without this every account stopped at
+  "created · pending confirmation" — the live chain now returns
+  POST bootstrap 302 → GET 302 → GET muse.ai/ 307 → GET disclosure.
+- Mount restart: body `{}` (no CSRF header, waterfall only) + POST
+  /api/auth/native/start when `flow_state == "new"`. The upstream
+  `{"resume": false}` variant is the post-rejection restart, not the mount one.
+- send-otp carries `region` (JP/US/CN from the identity language).
+- confirm-otp carries `security_key_related_origins: true`.
+- open_home seeds the JS-written `dpr` / `wd` cookies with per-profile values.
+- CAA funnel beacons (musepy.caa) fire at the browser's call sites with the
+  identity accept-language and one waterfall id; beacon failures are swallowed
+  and can never change the registration outcome.
+- Fingerprints: added `chrome131_android` (with `sec-ch-ua-mobile: ?1` forced —
+  curl_cffi 0.17.0 ships the Android preset with a Mobile UA but the desktop
+  hint `?0`) and `safari18_0_ios` (no Client Hints, Safari emits none). "auto"
+  now rotates across all four profiles; per-email identities still never rotate.
+- proxies: dynamic session marker regex now also matches `ssid-` (niceproxy
+  style); `Lsid-` (iprocket) was already covered.
+- UI: two new profile options (Android / iOS).
+
+Local verification: 103 backend tests passed, 3 proxy-engine loopback tests
+skipped (engine not installed on this machine), Ruff and node --check clean.
+Fixtures updated: restart asserts `{}`, /start and /api/auth/caa-events are
+served, send-otp asserts `region`, confirm-otp asserts the new flag, and the
+bootstrap chain now includes a 307 hop before the disclosure page.
+
+Live evidence retained in the local (ignored) data store: two succeeded task
+records with encrypted credentials; invite codes minted after wake.
+
+User follow-up (same day): the mobile presets were removed again — the tool
+ships the original desktop-browser variants only (chrome152 Windows/macOS,
+per-email seeds, three languages). All protocol fixes above (307 bootstrap,
+mount restart/start, region, security_key_related_origins, dpr/wd, CAA
+beacons, ssid- marker) are retained and are profile-independent.
+
+Second live validation of the patched desktop-only build (2026-12-05): a
+fresh Gmail task ran the full patched-app flow to `succeeded` — restart/start
+mount, OTP, register-completion 200, bootstrap chain 302-302-307-200,
+accept-tos, invite mint. Post-registration on the same task: VM wake +
+stateful-sharing + invite-code redeem returned HTTP 200
+(`redemptionStatus: redeemed`, `waitlistStatus: admitted`) and the account
+minted its own code; task record and credentials updated in the local store.
+No source changes were needed for this run — it exercised the fixes as
+shipped.
+
+Two-factor protocol reference added (`docs/two-factor.md`): the Accounts
+Center TOTP lifecycle (generate/rename/add/remove, doc_ids and exact request
+shape) captured live and verified end-to-end over pure HTTP using only the
+registration-flow credentials — first-time enable succeeded with a locally
+computed code, no browser and no authenticator app. The enable recipe lives
+as a validated scratch script; folding it into the app is pending a decision.
+
+Contact-point protocol reference added (`docs/contact-point.md`): the Accounts
+Center add-email chain (root query, add mutation, verify mutation, doc_ids and
+request shapes) captured live and then verified end-to-end over pure HTTP on
+the same account — add → programmatic-mailbox OTP retrieval → verify →
+CONFIRMED, unattended. Notable findings: no re-auth gate anywhere in the flow,
+mutation inputs need no actor/account ids, and the default contact point
+silently flips to the newest confirmed email. Same status as the 2FA recipe:
+validated scratch script, folding into the app pending a decision.
+
+Follow-up (same day): the remove path was captured live too — one
+`FXAccountsCenterUnifiedDeleteContactPointMutation` keyed by the base64
+`contact_point_id`, no re-auth even when the subject was the account's
+original registration email (deleted cleanly; two newer emails remained).
+`docs/contact-point.md` now covers add/verify/remove and notes the mailbox-
+recycling implication: a removed registration address is free at the Accounts
+Center layer, though re-registration acceptance remains untested. The remove
+mutation was then also executed over pure HTTP on one of the added tempmail
+addresses (success, state re-checked) — the whole contact-point lifecycle
+add/verify/remove is now pure-HTTP-verified end to end.
+
+Login flow reversed and verified (`docs/login.md`): captured a manual login
+from a fresh browser on a fresh proxy ssid, then re-implemented it unattended
+over pure HTTP. Login is email-OTP + TOTP on muse.ai's own native API —
+no password exists in the flow (`password_login_available: false`). One new
+endpoint vs registration (`/api/auth/native/two-factor`), one trap found the
+hard way: the `x-hatch-waterfall-id` must stay constant across the flow or
+two-factor rejects with `invalidTwoFactorState`. Full chain send-otp →
+mailbox poll → confirm-otp → locally computed TOTP → `frl_access_token` →
+bootstrap → live session succeeded from a clean session with only owned
+assets (readable contact point + TOTP seed), proving durable re-login.
+
+Password creation captured the same day (`docs/login.md` §5): Meta exposes
+no direct create-password for passwordless FRL accounts — the only path is
+the forgot-password surface on auth.meta.com (handle-forgot-password →
+8-digit email nonce → validate-nonce returns `encrypted_account_id` →
+update-password with a `#PWD_BROWSER:5` client-encrypted blob → server
+auto-starts login with `first_factor_nonce` → two_fac_login with TOTP).
+Browser-verified only; the pure-HTTP version is pending the well-known FB
+client-side password encryptor. `jazoest = 20000 + charsum` re-confirmed on
+three more auth.meta.com token pairs (9 total).
+
+Follow-up (same day): the password-creation chain now runs fully unattended
+over pure HTTP. The `#PWD_BROWSER:5` envelope was reversed from
+`EnvelopeEncryption.js` (NaCl sealed box over a random AES-256-GCM key, zero
+IV, AAD = timestamp ASCII) and proven two ways: a browser→Python round-trip
+decrypt against a self-generated keypair, and live server acceptance of the
+Python-built blob. Two transport keys unlocked the surface: the stored
+`auth.meta.com` `fs` cookie makes the server embed a live `fb_dtsg` in the
+forgot-password HTML (without it: 1357005/1357004), and the dtsg-less login
+surface computes `jazoest` from `lsd` with the same `+20000` rule. Scratch
+script `set_password.py`; details in `docs/login.md` §5.
+
+Post-registration hardening folded into the app (2026-12-05): new
+`app/hardening.py` (Accounts Center TOTP enable, spare contact point,
+password creation incl. the `#PWD_BROWSER:5` envelope), new
+`app/mailbox.py` (no-auth JSON temp-mail reader; sender filter matches
+both `security@account.meta.com` and `notification@email.meta.com`),
+optional `enable_2fa`/`spare_email`/`mailbox_api`/`set_password` task
+fields, credentials merge for the artifacts, and `pynacl` pinned. All
+steps are post-verification and best-effort — a hardening failure can
+never fail a verified account. 106 tests pass.
+
+Live results of the same-day registration probes: two temp-mail
+registrations were refused at `register-completion` (`registrationBlocked`,
+two different ssids — see `docs/registration-blocked-investigation.md`),
+and the recycled gmail diverged at confirm-otp (`ntp_upsell`, not
+`completion_required`) after send-otp had accepted it as a fresh
+registration. A second clean run (fresh exit IP, fresh random identity
+from a fresh store, different name/DOB) reproduced `ntp_upsell`
+identically — but a brand-NEW mailbox then showed the same state, proving
+`ntp_upsell` is simply the server's renamed post-OTP registration state.
+The app guard now accepts both names (see
+`docs/registration-blocked-investigation.md` correction); the
+recycled-mailbox question is reopened, not answered. The hardening chain
+itself (2FA/spare/password) remains verified on the lab account.
+
+Post-rename live registration (same evening): a fresh gmail task ran the
+full patched flow to `succeeded` (registered, verified, tos accepted).
+The task-time 2FA hardening hit a transient Accounts Center SSO window
+(404 seconds after account birth); `hardening._html` now retries, and a
+deferred standalone enable succeeded — TOTP seed minted and persisted to
+the encrypted store. Full registration → hardening lifecycle now works
+end-to-end inside the app.
+
+Same-night lifecycle completion (2026-12-05, later): the ordered chain was
+closed end-to-end on a fresh gmail account over pure HTTP — register →
+redeem → own code minted → TOTP enable → spare temp-mail attach+confirm
+(OTP read from the mailbox API) → registration email removal → password
+creation via the forgot-password chain (8-digit nonce auto-read from the
+temp-mail, TOTP confirmed locally). Three review fixes landed with it:
+
+- `drop_registration_email` task flag: after a spare contact point is
+  confirmed, the registration email is removed from the live session —
+  gated, so an account can never end up contact-less.
+- Invite redemption now runs *before* hardening: password creation
+  invalidates the authenticated session, which both redeem and the
+  contact-point mutations need.
+- `_tokens` no longer requires `profile_identifier` (some
+  `password_and_security` renders omit it; only `enable_totp` needs it).
+
+Operational notes: the deferred driver must be idempotent about an
+already-enabled TOTP (reuse the stored seed); fresh-account SSO may need
+minutes, not seconds, before the Accounts Center accepts the session; and
+OTP mail delivery to real mailboxes was observed silently failing for
+several addresses while temp-mail delivery kept working — provider- and
+mailbox-side, not client-side (fingerprint/impersonate verified rotating
+per task). 109 tests pass.
+
+Recycle link closed (2026-12-05, same night): the gmail released at the end
+of one full lifecycle was immediately re-registered as a brand-new muse
+account — send-otp classified it `flow=register / has_muse_account=false`,
+confirm-otp passed the dual-name state guard, completion created the second
+account, the previous account's own invite code redeemed, a new code minted,
+and the deferred driver finished TOTP → spare temp-mail → registration email
+release → password on the second account too. The perpetual chain
+(register → redeem → mint → 2FA → temp-mail → release → password → re-use
+the mailbox) is now proven end-to-end twice over pure HTTP with a single
+gmail; every cycle leaves the mailbox free again and hands the next invite
+code forward. Operational caveats that remain: fresh-account SSO needs a
+deferred hardening pass (minutes), and OTP mail delivery to real mailboxes
+was unreliable all evening while temp-mail delivery never failed.

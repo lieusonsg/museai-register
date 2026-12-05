@@ -76,3 +76,72 @@ explicit. An already-created mailbox must not be used as a fresh registration
 control. If both responses remain generic, server-side logs or a controlled
 comparison are required to identify the actual decision rule. Do not label any
 traffic difference as the cause without an acceptance comparison.
+
+## New data points (2026-12-05, tempmail + recycled-mailbox probes)
+
+Two additional refusal shapes were observed while testing the folded
+post-registration hardening (both from the patched app, sanitized
+diagnostics retained in the store):
+
+1. **Temp-mail domains refused at completion.** Two fresh mailboxes on
+   tradacauoai domains (`chatgptnhanquenmatkhau.click`), two different
+   proxy ssids (different exit IPs), different random local parts: both
+   passed send-otp (`flow: register`) and confirm-otp
+   (`completion_required`), then `register-completion` returned
+   `registrationBlocked`. Exit IP is therefore excluded as the single
+   variable for these two samples; the shared variable is the mailbox
+   domain (or provider reputation). The same domains DO receive Meta OTP
+   mail and work as Accounts Center contact points — the refusal is
+   specific to the registration surface.
+
+2. **Recycled registration mailbox diverges at confirm-otp.** After the
+   original gmail was removed as a contact point (account still alive,
+   logged in via tempmail), send-otp still classifies it as a fresh
+   registration (`flow: register`, `otp_sent`). The OTP itself is accepted
+   (HTTP 200, no error), but confirm-otp answers
+   `registration_state: "ntp_upsell"` with `requires_name`/`tos` fields —
+   not `completion_required` — so the app correctly stops before any
+   creation attempt. The server thus remembers prior mailbox usage past
+   contact-point removal; the address is "free" for OTP delivery but not
+   for the fresh-account funnel. Whether the ntp_upsell branch can still
+   lead to account creation is untested (needs a browser capture of that
+   screen).
+
+No automated retries were performed; each attempt was a separate task with
+one changed variable, per the uncertainty rules above.
+
+Clean-run confirmation (2026-12-05, later same day): the recycled-gmail
+divergence is **mailbox-bound, not environment-bound**. A second attempt
+eliminated every shared variable with the original registration: fresh
+proxy ssid (exit IP 122.31.185.214, never used against this mailbox or
+account), fresh scratch store — which also means a fresh random protocol
+identity (per-store identity key, so no shared fingerprint with the
+original registration — verified in `storage.identity_for`), fresh
+cookies, and a different name/DOB. Result identical: send-otp classifies
+as `flow: register`, the OTP is accepted (HTTP 200), confirm-otp answers
+`registration_state: ntp_upsell` (`requires_name`/`tos`) and never
+`completion_required`. The earlier IP-overlap theory is rejected; Meta's
+mailbox registry remembers prior use past contact-point removal.
+Untested: what the `ntp_upsell` branch itself leads to (needs a browser
+capture of that screen).
+
+
+## Correction (2026-12-05, evening): ntp_upsell is the renamed completion state
+
+A registration with a **brand-new gmail mailbox** (fresh IP, fresh identity,
+never used anywhere) also answered `registration_state: ntp_upsell` at
+confirm-otp — with the same `requires_name`/`tos` payload shape. Accepting
+that state and submitting register-completion succeeded end-to-end (account
+created, verified, hardened). Therefore:
+
+- `ntp_upsell` is the server's NEW normal post-OTP registration state (the
+  flow was renamed server-side during this day; the earlier
+  `completion_required` responses came from before the change). It is not a
+  mailbox-memory signal.
+- The recycled-gmail conclusion above is **retracted**: those runs stopped
+  only because the app's guard rejected the unrecognized state name.
+  Whether the recycled mailbox can complete registration is REOPENED and
+  untested with the patched guard (which now accepts both state names).
+- The temp-mail `registrationBlocked` refusals at completion remain valid
+  data points; those passed confirm-otp before the rename was observed and
+  were refused at the completion step itself.

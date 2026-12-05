@@ -297,6 +297,110 @@ class TaskManager:
                     task.condition.wait(timeout=0.4)
         raise ProtocolFailure("otp_timeout", "等待验证码超时；未提交账号创建")
 
+    def _harden(self, task, client, meta):
+        """Optional post-verification steps; failures never fail the account.
+
+        Recipes and transport details: docs/two-factor.md, docs/contact-point.md,
+        docs/login.md. Every artifact (TOTP seed, spare email, password) is
+        persisted into the encrypted credential store.
+        """
+        from . import hardening
+        from .mailbox import DEFAULT_BASE as DEFAULT_MAILBOX_BASE
+        from .mailbox import MailboxReader
+
+        def emit(message, kind="info"):
+            self._emit(task, message, kind)
+
+        def save():
+            self._save_credentials(task, client, meta)
+
+        extras = getattr(client, "hardening_meta", None)
+        artifacts = dict(extras) if isinstance(extras, dict) else {}
+
+        if task.config.enable_2fa:
+            self._stage(task, "hardening", "启用 TOTP 两步验证（Accounts Center）")
+            try:
+                seed_info = hardening.enable_totp(client.s, emit)
+                artifacts.update(seed_info)
+                client.hardening_meta = artifacts
+                save()
+                emit("两步验证已启用；种子已加密保存", "success")
+            except hardening.HardeningError as error:
+                emit(f"两步验证未完成（{error.step}）：{error}；账号本身不受影响", "warning")
+
+        spare = task.config.spare_email
+        if spare:
+            self._stage(task, "hardening", f"添加备用联系邮箱 {spare}")
+            try:
+                reader = MailboxReader(
+                    spare, base=task.config.mailbox_api or DEFAULT_MAILBOX_BASE
+                )
+                normalized = hardening.add_spare_email(
+                    client.s,
+                    spare,
+                    lambda started: reader.latest_code(digits=6, after_unix=started),
+                    emit,
+                )
+                spares = list(artifacts.get("spare_emails") or [])
+                spares.append(normalized)
+                artifacts["spare_emails"] = spares
+                client.hardening_meta = artifacts
+                save()
+                emit(f"备用邮箱 {normalized} 已确认", "success")
+            except Exception as error:
+                emit(f"备用邮箱未添加（{getattr(error, 'step', 'error')}）：{error}", "warning")
+
+        if task.config.drop_registration_email:
+            # Only with a spare confirmed in this run: an account must never
+            # end up contact-less. Order matters — this runs before set_password
+            # because a password change invalidates the very session the
+            # removal mutation needs (verified live 2026-12-05).
+            if not artifacts.get("spare_emails"):
+                emit("跳过移除注册邮箱：备用邮箱未确认，账号不能没有联系点", "warning")
+            else:
+                self._stage(task, "hardening", f"移除注册联系邮箱 {task.config.email}")
+                try:
+                    released = hardening.remove_contact_point(
+                        client.s, task.config.email, emit
+                    )
+                    history = list(artifacts.get("released_emails") or [])
+                    history.append(released)
+                    artifacts["released_emails"] = history
+                    client.hardening_meta = artifacts
+                    save()
+                    emit(f"注册邮箱 {released} 已移除，账号联系点切换为备用邮箱", "success")
+                except Exception as error:
+                    emit(
+                        f"注册邮箱未移除（{getattr(error, 'step', 'error')}）：{error}",
+                        "warning",
+                    )
+
+        if task.config.set_password:
+            seed = artifacts.get("totp_seed")
+            if not seed:
+                emit("跳过密码设置：没有可用的 TOTP 种子（需先启用两步验证）", "warning")
+            else:
+                self._stage(task, "hardening", "通过忘记密码链路创建账号密码")
+                password = hardening.generate_password()
+                try:
+                    login_cp = artifacts.get("spare_emails", [None])[0] or task.config.email
+                    reader = MailboxReader(
+                        login_cp, base=task.config.mailbox_api or DEFAULT_MAILBOX_BASE
+                    )
+                    hardening.set_password(
+                        client.s,
+                        password,
+                        lambda started: reader.latest_code(digits=8, after_unix=started),
+                        seed,
+                        emit,
+                    )
+                    artifacts["password"] = password
+                    client.hardening_meta = artifacts
+                    save()
+                    emit("账号密码已创建并加密保存", "success")
+                except Exception as error:
+                    emit(f"密码未创建（{getattr(error, 'step', 'error')}）：{error}", "warning")
+
     def _run(self, task):
         client = otp_session = None
         meta = None
@@ -358,7 +462,14 @@ class TaskManager:
                     ):
                         raise
                     self._emit(task, "验证码被拒绝，请输入最新验证码", "warning")
-            if data.get("registration_state") != "completion_required":
+            # 2026-12-05: the server renamed the post-OTP registration state.
+            # Fresh mailboxes now answer "ntp_upsell" (still carrying
+            # requires_name/tos, i.e. the same completion funnel) instead of
+            # "completion_required". Accept both until the new name settles.
+            if data.get("registration_state") not in {
+                "completion_required",
+                "ntp_upsell",
+            }:
                 raise ProtocolFailure(
                     "unexpected_otp_state", "验证码响应未进入资料完善阶段，已停止"
                 )
@@ -393,6 +504,9 @@ class TaskManager:
             client.validate_access()
             self._update(task, verified=True)
             self._save_credentials(task, client, meta)
+            # Redeem before hardening: the last hardening step (password
+            # creation) invalidates the authenticated session, and both the
+            # redeem and the contact-point mutations need a live one.
             if task.config.invite_code:
                 self._stage(task, "invite", "唤醒 VM 并兑换邀请码")
                 reason, own = client.redeem_checked(task.config.invite_code)
@@ -400,6 +514,7 @@ class TaskManager:
                 self._save_credentials(task, client, meta)
                 if reason != "redeemed":
                     self._emit(task, f"账号会话已验证；邀请码返回 {reason}", "warning")
+            self._harden(task, client, meta)
             self._update(
                 task,
                 status="succeeded",

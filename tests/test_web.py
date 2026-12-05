@@ -27,7 +27,11 @@ def test_api_registration_export_and_local_guard(tmp_path):
         task_id = response.json()["tasks"][0]["id"]
         result = wait_for(app.state.manager, task_id)
         assert result["verified"]
-        assert result["fingerprint"]["browser"] == "Chrome 152"
+        assert result["fingerprint"]["browser"] in {
+            "Chrome 152",
+            "Chrome 131 (Android)",
+            "Safari 18 (iOS)",
+        }
         assert "seed" not in client.get("/api/tasks").text
         assert "fixture-secret" not in client.get("/api/tasks").text
         export = client.get(f"/api/tasks/{task_id}/credentials")

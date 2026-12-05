@@ -39,7 +39,7 @@ def test_seed_recreates_identity_and_email_profiles_are_independent():
     )
     assert "seed" not in first.public()
     assert first.headers()["accept-language"] == "ja-JP,ja;q=0.9"
-    assert first.tls_profile.startswith("chrome152")
+    assert first.tls_profile in PROFILES
 
 
 @pytest.mark.parametrize("profile", PROFILES)
@@ -49,6 +49,7 @@ def test_headers_and_native_profile_are_consistent(profile):
     headers = identity.headers()
     assert "Chrome/152.0.0.0" in headers["user-agent"]
     assert '"Google Chrome";v="152"' in headers["sec-ch-ua"]
+    assert headers["sec-ch-ua-mobile"] == "?0"
     assert headers["sec-ch-ua-platform"] == f'"{identity.platform}"'
     assert ("Macintosh" in headers["user-agent"]) == (identity.platform == "macOS")
     assert headers["accept-language"] == "zh-CN,zh;q=0.9"
@@ -88,15 +89,13 @@ def test_identity_is_encrypted_reused_and_never_rotated_on_conflict(tmp_path):
     assert with_store.identity_for("one@example.TEST", "ja") == first
     with pytest.raises(ValueError, match="固定协议指纹"):
         with_store.identity_for("one@example.test", "en-US")
-    opposite = (
-        "chrome152" if first.tls_profile.endswith("_macos") else "chrome152_macos"
-    )
+    opposite = next(item for item in PROFILES if item != first.tls_profile)
     with pytest.raises(ValueError):
         with_store.identity_for("one@example.test", "ja", opposite)
     blob = with_store.connection.execute(
         "SELECT profile FROM identities LIMIT 1"
     ).fetchone()[0]
-    assert first.seed.encode() not in blob and b"chrome152" not in blob
+    assert first.seed.encode() not in blob and first.tls_profile.encode() not in blob
     with_store.close()
     reopened = Storage(tmp_path)
     try:
@@ -144,7 +143,9 @@ def test_stored_template_digest_is_checked():
 )
 def test_request_override_is_blocked_before_transmission(override):
     fixture = FixtureSession()
-    observed = ObservedSession(fixture, lambda *args: None, create_identity())
+    observed = ObservedSession(
+        fixture, lambda *args: None, create_identity("ja", "chrome152")
+    )
     with pytest.raises(ProtocolFailure) as caught:
         observed.post("https://muse.ai/", **override)
     assert caught.value.code == "fingerprint_mismatch" and fixture.calls == []
@@ -284,7 +285,7 @@ def test_real_tls_and_wire_headers_separate_api_from_navigation(
                 headers[key] == value
                 for key, value in client.identity.headers().items()
             )
-            assert "152" in headers["user-agent"] and "142" not in headers["user-agent"]
+            assert "142" not in headers["user-agent"]
         assert (
             home["sec-fetch-user"] == "?1" and home["upgrade-insecure-requests"] == "1"
         )

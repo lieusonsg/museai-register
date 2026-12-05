@@ -10,6 +10,18 @@ from curl_cffi import Curl
 SCHEMA = 1
 DEFAULT_BROWSER = "Chrome 152"
 PROFILES = ("chrome152", "chrome152_macos")
+BROWSERS = {
+    "chrome152": "Chrome 152",
+    "chrome152_macos": "Chrome 152",
+}
+USER_AGENTS = {
+    "chrome152": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
+    "chrome152_macos": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
+}
+VIEWPORTS = {
+    "chrome152": ("1", "1920x947"),
+    "chrome152_macos": ("2", "1728x1117"),
+}
 LANGUAGES = {
     "ja": "ja-JP,ja;q=0.9",
     "en-US": "en-US,en;q=0.9",
@@ -50,14 +62,17 @@ class BrowserIdentity:
     def platform(self):
         return "macOS" if self.tls_profile.endswith("_macos") else "Windows"
 
+    @property
+    def browser(self):
+        return BROWSERS[self.tls_profile]
+
+    def viewport_cookies(self):
+        """The dpr / wd pair the site's own JS would write for this profile."""
+        return VIEWPORTS[self.tls_profile]
+
     def headers(self):
-        system = (
-            "Macintosh; Intel Mac OS X 10_15_7"
-            if self.platform == "macOS"
-            else "Windows NT 10.0; Win64; x64"
-        )
         return {
-            "user-agent": f"Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
+            "user-agent": USER_AGENTS[self.tls_profile],
             "sec-ch-ua": '"Chromium";v="152", "Not?A_Brand";v="24", "Google Chrome";v="152"',
             "sec-ch-ua-mobile": "?0",
             "sec-ch-ua-platform": f'"{self.platform}"',
@@ -68,7 +83,7 @@ class BrowserIdentity:
         details = {
             "schema": SCHEMA,
             "id": self.profile_id,
-            "browser": DEFAULT_BROWSER,
+            "browser": self.browser,
             "tls_profile": self.tls_profile,
             "platform": self.platform,
             "language": self.language,

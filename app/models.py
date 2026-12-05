@@ -48,6 +48,11 @@ class AccountInput(ProxyInput):
     date_of_birth: date
     otp_url: str = Field(default="", max_length=2048)
     invite_code: str = Field(default="", max_length=100)
+    enable_2fa: bool = False
+    spare_email: str = Field(default="", max_length=254)
+    mailbox_api: str = Field(default="", max_length=2048)
+    drop_registration_email: bool = False
+    set_password: bool = False
     language: str = Field(default="ja", pattern=r"^(ja|en-US|zh-CN)$")
     browser_profile: Literal["auto", "chrome152", "chrome152_macos"] = "auto"
     otp_timeout: int = Field(default=180, ge=30, le=600)
@@ -61,6 +66,34 @@ class AccountInput(ProxyInput):
             raise ValueError("邮箱格式无效")
         local, domain = value.rsplit("@", 1)
         return local + "@" + domain.lower()
+
+    @field_validator("spare_email")
+    @classmethod
+    def spare_email_shape(cls, value):
+        if not value:
+            return value
+        if not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+", value):
+            raise ValueError("备用邮箱格式无效")
+        local, domain = value.rsplit("@", 1)
+        return local + "@" + domain.lower()
+
+    @field_validator("mailbox_api")
+    @classmethod
+    def mailbox_api_shape(cls, value):
+        if not value:
+            return value
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.fragment:
+                raise ValueError
+            if any(char.isspace() for char in value) or "\\" in value:
+                raise ValueError
+            if parsed.username or parsed.password:
+                raise ValueError
+            _ = parsed.port
+        except ValueError:
+            raise ValueError("请填写有效的完整 URL") from None
+        return value.rstrip("/")
 
     @field_validator("first_name", "last_name", "invite_code")
     @classmethod

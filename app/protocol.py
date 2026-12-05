@@ -2,8 +2,9 @@ import json
 import re
 import sys
 import uuid
+from http.cookiejar import Cookie
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from .diagnostics import request_snapshot, response_snapshot
 from .fingerprints import create_identity
@@ -14,9 +15,20 @@ if not (UPSTREAM / "musepy" / "client.py").is_file():
     raise RuntimeError("缺少协议依赖，请先运行 git submodule update --init --recursive")
 sys.path.insert(0, str(UPSTREAM))
 
-from musepy.client import BASE, HEADERS_HTML, HEADERS_JSON, MuseClient  # noqa: E402
+from musepy.caa import Caa  # noqa: E402
+from musepy.client import (  # noqa: E402
+    BASE,
+    BOOTSTRAP_URL,
+    HEADERS_HTML,
+    HEADERS_JSON,
+    MuseClient,
+    parse_onboarding,
+)
 from musepy.client import MuseError as MuseError  # noqa: E402
 from musepy.otp import select_otp as select_otp  # noqa: E402
+
+# The browser derives this from its locale and sends it with send-otp.
+REGIONS = {"ja": "JP", "en-US": "US", "zh-CN": "CN"}
 
 
 class ProtocolFailure(RuntimeError):
@@ -136,12 +148,26 @@ class ProtocolClient(MuseClient):
         self.proxy_check = self.route.enabled and config.proxy_check
         self.exit_address = None
         self.waterfall_id = str(uuid.uuid4())
+        # Same waterfall id for every beacon and every header, like the site's
+        # own logger; accept-language must match the identity or the wrapper's
+        # fingerprint guard rejects the request before it is sent.
+        self.caa = Caa(
+            self.fp, self.identity.headers()["accept-language"], self.waterfall_id
+        )
         self.s = ObservedSession(self.s, emit, self.identity)
         self.completion_sent = False
         emit(
-            f"账号协议指纹：{self.identity.profile_id[:12]} · Chrome 152 / {self.identity.platform} · UA / Client Hints / TLS 固定",
+            f"账号协议指纹：{self.identity.profile_id[:12]} · {self.identity.browser} / {self.identity.platform} · UA / Client Hints / TLS 固定",
             "info",
         )
+
+    def _beacon(self, action):
+        # Funnel telemetry mirrors the real frontend; it must never be able to
+        # change the registration outcome, so failures are swallowed.
+        try:
+            action(self.s)
+        except Exception:
+            pass
 
     def check_proxy(self):
         address = exit_ip(self.s, timeout=self.timeout)
@@ -168,11 +194,102 @@ class ProtocolClient(MuseClient):
         return headers
 
     def open_home(self):
-        return self.s.get(
-            BASE + "/",
+        response = super().open_home()
+        if response.status_code == 200:
+            # dpr / wd are written by the site's own JS during page load; a
+            # pure-HTTP client seeds the matching pair right after landing.
+            dpr, size = self.identity.viewport_cookies()
+            for name, value in (("dpr", dpr), ("wd", size)):
+                self.s.cookies.jar.set_cookie(
+                    Cookie(
+                        0, name, value, None, False, ".muse.ai", True, True, "/",
+                        True, True, None, True, None, None, {}, False,
+                    )
+                )
+        return response
+
+    def restart(self, resume=False):
+        """Browser mount sequence: restart with an empty body (no CSRF yet),
+        then POST /start when the server reports a brand-new flow. The upstream
+        {"resume": false} variant is the post-rejection restart, not the mount
+        one; `resume` is kept for signature compatibility and ignored."""
+        headers = self._h(dict(HEADERS_JSON))
+        headers["X-Hatch-Waterfall-Id"] = self.waterfall_id
+        response = self.s.post(
+            BASE + "/api/auth/native/restart",
             impersonate=self.fp,
-            headers=self._h(HEADERS_HTML, {"sec-fetch-site": "none"}),
+            headers=headers,
+            data="{}",
         )
+        if response.status_code != 201:
+            raise MuseError(
+                f"restart {response.status_code}: {response.text[:120]}"
+            )
+        data = self._json(response)
+        self.csrf = data.get("csrf_token")
+        if not self.csrf:
+            raise MuseError("restart did not return csrf_token")
+        if data.get("flow_state") == "new":
+            started = self.s.post(
+                BASE + "/api/auth/native/start",
+                impersonate=self.fp,
+                headers=self._auth_headers(),
+                data="{}",
+            )
+            if started.status_code not in (200, 201):
+                raise MuseError(
+                    f"start {started.status_code}: {started.text[:120]}"
+                )
+        return data
+
+    def send_otp(self, email):
+        self._beacon(self.caa.page_shown)
+        self._beacon(self.caa.focus)
+        self._beacon(self.caa.continue_clicked)
+        region = REGIONS.get(self.identity.language, "JP")
+        response = self.s.post(
+            BASE + "/api/auth/native/send-otp",
+            impersonate=self.fp,
+            headers=self._auth_headers(),
+            data=json.dumps({"contact_point": email, "region": region}),
+        )
+        if response.status_code not in (200, 201):
+            raise MuseError(
+                f"send-otp {response.status_code}: {response.text[:120]}"
+            )
+        self._beacon(self.caa.registration_start)
+        return self._json(response)
+
+    def confirm_otp(self, code):
+        self._beacon(self.caa.otp_typed)
+        response = self.s.post(
+            BASE + "/api/auth/native/confirm-otp",
+            impersonate=self.fp,
+            headers=self._auth_headers(),
+            data=json.dumps(
+                {
+                    "otp_code": code,
+                    "remember_device": True,
+                    "supports_muse_link_transparency": True,
+                    "security_key_related_origins": True,
+                }
+            ),
+        )
+        if response.status_code != 200:
+            raise MuseError(
+                f"confirm-otp {response.status_code}: {response.text[:120]}"
+            )
+        data = self._json(response)
+        tos = data.get("tos")
+        if (
+            isinstance(tos, dict)
+            and isinstance(tos.get("content_version"), str)
+            and tos["content_version"].strip()
+        ):
+            self.tos_content_version = tos["content_version"]
+        self._beacon(self.caa.otp_success)
+        self._beacon(self.caa.birthday_start)
+        return data
 
     def _auth_headers(self):
         headers = super()._auth_headers()
@@ -206,8 +323,13 @@ class ProtocolClient(MuseClient):
                 "completion_already_sent", "同一任务不能重复提交账号创建"
             )
         self.completion_sent = True
+        self._beacon(self.caa.birthday_next)
         data = super().register_completion(*args, **kwargs)
         meta = data.get("auth_meta_session")
+        if isinstance(meta, dict) and meta.get("frl_account_id"):
+            identifier = meta["frl_account_id"]
+            self._beacon(lambda session: self.caa.create_success(session, identifier))
+            self._beacon(lambda session: self.caa.login_success(session, identifier))
         if (
             not isinstance(meta, dict)
             or not isinstance(meta.get("frl_access_token"), str)
@@ -219,6 +341,70 @@ class ProtocolClient(MuseClient):
                 "创建接口返回 HTTP 200，但未返回明确会话结果；请先检查邮箱，勿重复注册",
             )
         return data
+
+    def activate_session(self, frl_access_token):
+        """Upstream bootstrap with 301/302/303/307/308 redirects; 307/308 keep
+        the method and body per RFC 7231. The pinned upstream only follows
+        301/302/303 and aborts on the 307 hop the live site now returns."""
+        if not isinstance(frl_access_token, str) or not frl_access_token.strip():
+            raise MuseError("activate_session missing frl_access_token")
+        url, method, hops = BOOTSTRAP_URL, "POST", 0
+        while True:
+            headers = self._h(dict(HEADERS_HTML))
+            if method == "POST":
+                headers.update(
+                    {
+                        "content-type": "application/x-www-form-urlencoded",
+                        "origin": BASE,
+                        "referer": BASE + "/",
+                        "sec-fetch-dest": "document",
+                        "sec-fetch-mode": "navigate",
+                        "sec-fetch-site": "cross-site",
+                        "upgrade-insecure-requests": "1",
+                        "cache-control": "max-age=0",
+                        "priority": "u=0, i",
+                    }
+                )
+                response = self.s.post(
+                    url,
+                    impersonate=self.fp,
+                    headers=headers,
+                    data=urlencode({"frl_access_token": frl_access_token}),
+                    allow_redirects=False,
+                )
+            else:
+                response = self.s.get(
+                    url, impersonate=self.fp, headers=headers, allow_redirects=False
+                )
+            if response.status_code in (301, 302, 303, 307, 308):
+                hops += 1
+                if hops > 6:
+                    raise MuseError("activate_session 重定向次数过多")
+                url = self._trusted_location(
+                    response.headers.get("location"), url
+                )
+                method = method if response.status_code in (307, 308) else "GET"
+                continue
+            break
+        if response.status_code != 200:
+            raise MuseError(
+                f"activate_session 引导失败 {response.status_code}: {response.text[:120]}"
+            )
+        final = urlsplit(url)
+        if final.hostname != "muse.ai":
+            raise MuseError(f"activate_session 最终落在非 muse.ai 域（{final.hostname}）")
+        onboarding = parse_onboarding(response.text)
+        if onboarding["state"] == "waitlist":
+            raise MuseError("region_waitlist")
+        if onboarding["state"] != "disclosure":
+            raise MuseError(
+                f"disclosure_context_unresolved ({onboarding.get('reason')})"
+            )
+        onboarding["source_url"] = urlunsplit(
+            ("https", final.hostname, final.path or "/", "", "")
+        )
+        self.onboarding = onboarding
+        return onboarding
 
     def validate_access(self):
         response = self.invite()
@@ -296,7 +482,7 @@ class ProtocolClient(MuseClient):
         )
 
     def credentials(self, email, meta=None):
-        return {
+        data = {
             "email": email,
             "credential_type": "meta_frl_and_hatch_session",
             "protocol_fingerprint": self.identity.public()
@@ -316,3 +502,7 @@ class ProtocolClient(MuseClient):
                 for c in self.s.cookies.jar
             ],
         }
+        extra = getattr(self, "hardening_meta", None)
+        if isinstance(extra, dict):
+            data.update(extra)
+        return data

@@ -78,10 +78,17 @@ class FixtureSession:
             and kwargs.get("headers", {}).get("content-type") == "application/json"
             else None
         )
+        if path == "/api/auth/caa-events":
+            return Response(202, {"accepted": True})
         if path == "/api/auth/native/restart":
-            assert payload == {"resume": False}
-            return Response(201, {"csrf_token": "fixture-csrf", "flow_state": "email"})
+            assert payload == {}
+            return Response(
+                201, {"csrf_token": "fixture-csrf", "flow_state": "started"}
+            )
+        if path == "/api/auth/native/start":
+            return Response(201, {"flow_state": "started"})
         if path == "/api/auth/native/send-otp":
+            assert payload is not None and payload.get("region") == "JP"
             if self.scenario == "existing":
                 return Response(
                     201,
@@ -104,6 +111,7 @@ class FixtureSession:
         if path == "/api/auth/native/confirm-otp":
             assert payload["supports_muse_link_transparency"] is True
             assert payload["remember_device"] is True
+            assert payload["security_key_related_origins"] is True
             if payload["otp_code"] == "000000":
                 return Response(
                     400, {"type": "invalidOtp", "private": "never-log-this-body"}
@@ -163,9 +171,14 @@ class FixtureSession:
             location = (
                 "https://untrusted.example/steal"
                 if self.scenario == "bad_redirect"
-                else "https://muse.ai/access/disclosure?transient=fixture"
+                else "https://muse.ai/"
             )
             return Response(302, headers={"location": location})
+        if path == "/" and method == "GET" and kwargs.get("allow_redirects") is False:
+            # The live chain now lands on a 307 hop before the disclosure page.
+            return Response(
+                307, headers={"location": "https://muse.ai/access/disclosure?transient=fixture"}
+            )
         if path == "/access/disclosure":
             assert kwargs["allow_redirects"] is False
             return Response(text=flight_html(self.scenario == "waitlist"))

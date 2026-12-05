@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 SESSION_MARKER = re.compile(
-    r"(?P<prefix>(?:^|[-_])(?:lsid|sessid|session|sid)[-_=])(?P<value>[A-Za-z0-9]+)",
+    r"(?P<prefix>(?:^|[-_])(?:sessid|session|lsid|ssid|sid)[-_=])(?P<value>[A-Za-z0-9]+)",
     re.I,
 )
 
