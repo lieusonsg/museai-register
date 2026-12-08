@@ -73,7 +73,7 @@ def test_redeem_precedes_hardening_and_registration_email_is_dropped(
     )
     monkeypatch.setattr(
         hardening, "set_password",
-        lambda session, password, fetch_otp, seed, emit=None: order.append("password")
+        lambda session, password, fetch_otp, seed, emit=None, email=None: order.append("password")
         or True,
     )
 
@@ -111,7 +111,7 @@ def test_registration_email_survives_when_no_spare_was_confirmed(
     )
     monkeypatch.setattr(
         hardening, "set_password",
-        lambda session, password, fetch_otp, seed, emit=None: order.append("password")
+        lambda session, password, fetch_otp, seed, emit=None, email=None: order.append("password")
         or True,
     )
 

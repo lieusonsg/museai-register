@@ -320,12 +320,31 @@ def add_spare_email(session, email, fetch_otp, emit=quiet):
     return normalized
 
 
-def set_password(session, password, fetch_otp, totp_seed, emit=quiet):
+def _recovery_contact(payload):
+    """The encrypted email contact from a handle-forgot-password response.
+
+    2026-12-08 flow: the server stopped dispatching the nonce mail at
+    handle-forgot-password. It now returns the account's eligible contact
+    points (``initiate_view_data.all_cps[]``, each with an ``encrypted_cp``)
+    and a separate ``/api/reset-password/send-nonce/`` call performs the
+    dispatch. Responses without ``all_cps`` belong to the legacy shape
+    (mail already dispatched, plaintext contact accepted downstream).
+    """
+    body = payload.get("payload") or {}
+    for cp in (body.get("initiate_view_data") or {}).get("all_cps") or []:
+        if cp.get("cp_type") == "EMAIL_ADDRESS" and cp.get("encrypted_cp"):
+            return cp["encrypted_cp"]
+    return None
+
+
+def set_password(session, password, fetch_otp, totp_seed, emit=quiet, email=None):
     """Create a password via the auth.meta.com forgot-password chain.
 
     ``fetch_otp(started_unix)`` must return the 8-digit email nonce.
     Requires the registration session's auth.meta.com ``fs`` cookie (it
-    embeds a live fb_dtsg into the page HTML).
+    embeds a live fb_dtsg into the page HTML). ``email`` is the contact
+    point to recover (the confirmed spare); when omitted it is read from
+    Accounts Center state.
     """
     page = _html(session, AUTH_META + "/forgot_password/")
     lsd = re.search(r'\["LSD",\[\],\{"token":"([^"]+)"', page)
@@ -364,31 +383,71 @@ def set_password(session, password, fetch_otp, totp_seed, emit=quiet):
         return _post_json(session, AUTH_META + path, params, headers, path)
 
     started = int(time.time())
+    contact = email or _cp_address(session)
     payload = call("/api/reset-password/handle-forgot-password/", {
-        "contact_point": _cp_address(session), "qpl_join_id": secrets.token_hex(8),
+        "contact_point": contact, "qpl_join_id": secrets.token_hex(8),
         "caa_event_flow": "account_recovery", "csi": "",
         "event_client_time": f"{time.time():.3f}", "waterfall_id": waterfall,
     })
     if not ((payload.get("payload") or {}).get("account_cuid")):
         raise HardeningError("handle_failed", "handle-forgot-password rejected the address")
+    encrypted_cp = _recovery_contact(payload)
+    if encrypted_cp:
+        # 2026-12-08+: the mail is dispatched by a dedicated send-nonce call
+        # carrying the server-issued encrypted contact point.
+        call("/api/reset-password/send-nonce/", {
+            "contact_point": encrypted_cp, "is_contact_point_encrypted": "true",
+            "qpl_join_id": secrets.token_hex(8), "caa_event_flow": "account_recovery",
+            "csi": "", "event_client_time": f"{time.time():.3f}",
+            "waterfall_id": waterfall,
+        })
+        submit_cp, encrypted_flag = encrypted_cp, "true"
+    else:
+        submit_cp, encrypted_flag = contact, "false"
     emit("重置邮件已发送，等待 8 位验证码")
     nonce = fetch_otp(started)
-    payload = call("/api/reset-password/validate-nonce/", {
-        "contact_point": _cp_address(session), "is_contact_point_encrypted": "false",
-        "nonce": nonce, "qpl_join_id": secrets.token_hex(8),
-        "caa_event_flow": "account_recovery", "csi": "",
-        "event_client_time": f"{time.time():.3f}", "waterfall_id": waterfall,
-    })
-    selector = ((payload.get("payload") or {}).get("account_selector_data") or [{}])[0]
-    encrypted_account_id = selector.get("encrypted_account_id")
+    # Observed live 2026-12-08: a first validate right after the contact-point
+    # mutations can answer 3571094 ("The code that you entered is incorrect")
+    # even though the nonce value is right — re-dispatching send-nonce and
+    # validating the (server-reused) code again succeeds. Retry once.
+    selector = encrypted_account_id = None
+    for attempt in range(2):
+        try:
+            payload = call("/api/reset-password/validate-nonce/", {
+                "contact_point": submit_cp, "is_contact_point_encrypted": encrypted_flag,
+                "nonce": nonce, "qpl_join_id": secrets.token_hex(8),
+                "caa_event_flow": "account_recovery", "csi": "",
+                "event_client_time": f"{time.time():.3f}", "waterfall_id": waterfall,
+            })
+        except HardeningError as error:
+            if attempt or "3571094" not in str(error):
+                raise
+            emit("验证码暂未生效，重新发送后重试一次")
+            time.sleep(3)
+            if encrypted_cp:
+                call("/api/reset-password/send-nonce/", {
+                    "contact_point": encrypted_cp,
+                    "is_contact_point_encrypted": "true",
+                    "qpl_join_id": secrets.token_hex(8),
+                    "caa_event_flow": "account_recovery", "csi": "",
+                    "event_client_time": f"{time.time():.3f}",
+                    "waterfall_id": waterfall,
+                })
+            nonce = fetch_otp(started)
+            continue
+        selector = ((payload.get("payload") or {}).get("account_selector_data") or [{}])[0]
+        encrypted_account_id = selector.get("encrypted_account_id")
+        if encrypted_account_id:
+            break
+        raise HardeningError("nonce_rejected", "validate-nonce returned no account id")
     if not encrypted_account_id:
         raise HardeningError("nonce_rejected", "validate-nonce returned no account id")
     ts = str(int(time.time()))
     blob = pwd_browser_envelope(pub_hex, key_id, password, ts)
     payload = call("/api/reset-password/update-password/", {
-        "contact_point": _cp_address(session), "csi": "",
+        "contact_point": submit_cp, "csi": "",
         "encrypted_account_id": encrypted_account_id,
-        "is_contact_point_encrypted": "false", "is_parental_consent_flow": "false",
+        "is_contact_point_encrypted": encrypted_flag, "is_parental_consent_flow": "false",
         "native_sso_etoken": "", "new_password": blob, "nonce": nonce,
         "qpl_join_id": secrets.token_hex(8), "stay_logged_in": "true",
         "waterfall_id": waterfall, "caa_event_flow": "account_recovery",

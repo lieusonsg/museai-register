@@ -145,3 +145,45 @@ created, verified, hardened). Therefore:
 - The temp-mail `registrationBlocked` refusals at completion remain valid
   data points; those passed confirm-otp before the rename was observed and
   were refused at the completion step itself.
+
+## 2026-12-08 — post-creation age-verification wall (`ccv_required`)
+
+A fresh-gmail signup (adult DOB, same pure-HTTP stack, a fresh proxy-provider
+exit) created its Meta account cleanly (send-otp/confirm-otp/completion all
+200, frl session minted) but the muse bootstrap hop chain landed on
+`https://muse.ai/access/verification` instead of `/access/disclosure`, so
+activation could not resolve and the task ended `partial`
+(`registered=true`, `verified=false`). The page's flight payload carries:
+
+    resolvedDestination: "activation"
+    ccvStatus: "ccv_required"
+    waitlistStatus: "waitlisted"
+    hasHatchAccess: true, isGeoGated: false
+    inviteCodeEntryAvailable: false
+    ageVerificationMethods: ["CREDIT_CARD","FACEBOOK","INSTAGRAM"]
+    ageVerificationLayout: "METHOD_SELECTOR"
+
+Observations, no conclusions beyond them:
+
+- This is an age-assurance step (`ccv`), not the earlier
+  `registrationBlocked` completion refusal; it appears AFTER successful
+  account creation, inside the muse access funnel.
+- First sighting: neither 2026-12-05 lifecycle account hit it. Whether it
+  is a fresh rollout, sampling, or triggered by signup/IP signals is
+  unknown. One data point only.
+- Effect on the chain: everything muse-side that needs the activated app
+  (invite redeem, own-code mint) is unreachable while the wall stands;
+  `inviteCodeEntryAvailable: false`.
+- Effect on Meta-side hardening: none observed so far — Accounts Center
+  SSO and contact-point mutations operate independently of the muse
+  funnel and completed normally for the same account (TOTP enable, spare
+  confirm, registration-email release). The forgot-password nonce
+  mystery is RESOLVED (same day, browser reverse): the server split the
+  recovery flow — `handle-forgot-password` no longer dispatches mail; a
+  new `/api/reset-password/send-nonce/` call does (see
+  `docs/login.md` §5.1). Mail delivery was never failing; the dispatch
+  call was missing from the recipe. Both mailboxes were silent because
+  nothing was ever sent.
+- The three offered methods (card, Facebook, Instagram) all involve user
+  credentials/assets outside this tool's scope; the tool will not automate
+  them.

@@ -393,6 +393,7 @@ class TaskManager:
                         lambda started: reader.latest_code(digits=8, after_unix=started),
                         seed,
                         emit,
+                        email=login_cp,
                     )
                     artifacts["password"] = password
                     client.hardening_meta = artifacts

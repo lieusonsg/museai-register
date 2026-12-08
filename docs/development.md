@@ -471,3 +471,15 @@ taxonomy up to recycle). The trigger was a clone tool burning 45 minutes
 on an IP-rotation bug while believing it held the registration's sticky
 session.
 
+Third full cycle + CCV datapoint (2026-12-08, evening): a fresh-gmail run
+(the third lab account) completed the entire chain again — register, verify
+(no age wall this time), redeem of the previous account's code, own code
+ALRO18 minted, deferred TOTP/temp-mail/release pass, and password via the
+new send-nonce recipe. CCV tally is now 1-of-2 signups walled, so the age
+check is per-signup (sampling or risk signals), not a hard rollout. Two
+recipe refinements landed with it: the deferred driver is idempotent
+about an already-enabled TOTP, and `set_password` retries validate-nonce
+once (re-dispatch + re-read) on transient 3571094 "incorrect code" —
+observed once right after the contact-point mutations even though the
+nonce value was correct; the re-validated (server-reused) code passed.
+110 tests pass.

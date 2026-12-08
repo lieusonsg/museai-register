@@ -97,3 +97,18 @@ def test_account_id_is_optional_for_contact_point_pages():
         hardening.enable_totp(FakeSession())
     assert caught.value.step == "tokens_missing"
     assert "profile_identifier" in str(caught.value)
+
+
+def test_recovery_contact_extraction():
+    # 2026-12-08 live shape: eligible contact points arrive encrypted and
+    # the nonce dispatch moved to a dedicated send-nonce call.
+    new_shape = {"payload": {"account_cuid": "x", "initiate_view_data": {"all_cps": [
+        {"encrypted_cp": "ENC1", "display_cp": "a@b.test",
+         "cp_type": "EMAIL_ADDRESS", "is_user_entered_cp": True},
+        {"encrypted_cp": "ENC2", "cp_type": "PHONE_NUMBER"},
+    ]}}}
+    assert hardening._recovery_contact(new_shape) == "ENC1"
+    # legacy shape (and phone-only) -> None, plaintext path stays valid
+    assert hardening._recovery_contact({"payload": {"account_cuid": "x"}}) is None
+    assert hardening._recovery_contact({"payload": {"initiate_view_data": {
+        "all_cps": [{"encrypted_cp": "E", "cp_type": "PHONE_NUMBER"}]}}}) is None

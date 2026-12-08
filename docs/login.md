@@ -140,6 +140,36 @@ re-observed (the follow-up login in this capture used the email-OTP path:
 (`source_app_id=156749723264603`) → `otp-login` → `two_fac_login` —
 same first_factor_nonce mechanism as above).
 
+### 5.1 Flow change observed 2026-12-08 (send-nonce split)
+
+Meta split the recovery dispatch out of `handle-forgot-password`. The
+browser walk-through (captured with bodies) showed:
+
+1. `handle-forgot-password` (plaintext contact point) now only *resolves*
+   the account. Its payload adds `initiate_view_data.all_cps[]` — the
+   eligible contact points, each as `{encrypted_cp, display_cp, cp_type,
+   is_user_entered_cp}` — plus `is_upr_eligible` and
+   `should_send_code_for_skipped_picker`. **No mail is dispatched here.**
+2. NEW step `POST /api/reset-password/send-nonce/` with
+   `contact_point=<encrypted_cp>` and `is_contact_point_encrypted=true`
+   (same `waterfall_id`, same lsd/jazoest/entry-nonce headers) performs
+   the dispatch. Response is an empty payload `{}`.
+3. `validate-nonce` and `update-password` now also take the
+   `encrypted_cp` + `is_contact_point_encrypted=true` form.
+   `validate-nonce` still returns `account_selector_data[0].
+   encrypted_account_id`; `update-password` still returns
+   `login_response.confirmed`, `first_factor_nonce` and a fresh
+   `dtsgToken`.
+4. `two_fac_login` is unchanged but must carry the fresh `dtsgToken`
+   from `update-password` as `fb_dtsg` (jazoest recomputed over it).
+
+Symptom of the old recipe against the new server: `handle-forgot-password`
+returns 200 + `account_cuid` yet no mail ever arrives anywhere — the
+dispatch call was simply never made. `app/hardening.set_password` now
+detects `all_cps[]`, performs the `send-nonce` call and switches the
+downstream submissions to the encrypted form (`_recovery_contact`);
+responses without `all_cps` keep the legacy plaintext path.
+
 ## 6. Status
 
 - Login validated end-to-end, unattended, from a clean session (new
