@@ -455,3 +455,19 @@ gmail; every cycle leaves the mailbox free again and hands the next invite
 code forward. Operational caveats that remain: fresh-account SSO needs a
 deferred hardening pass (minutes), and OTP mail delivery to real mailboxes
 was unreliable all evening while temp-mail delivery never failed.
+
+Playbook set added (2026-12-06): `docs/playbook/` — six documents written
+for agents cloning this capability into new tools. They encode the paid-for
+lessons rather than the wire format (which stays in the three protocol
+references): session/IP continuity (the deferred-pass exit-IP invariant,
+session invalidation matrix, canonical hardening order, hop-by-hop
+bootstrap), OTP mail delivery (201-vs-delivered, sender-filter substring
+trap, mailbox rate-limits, the one-variable delivery probe), proxy
+provider semantics (sticky tokens, render/rotate hazards, pool health,
+safe-retry boundaries), server states and guards (rename-tolerant guards,
+error-code translation, uncertainty preservation), and agent reasoning
+pitfalls (premature conclusions, self-deceiving verifications, proof
+taxonomy up to recycle). The trigger was a clone tool burning 45 minutes
+on an IP-rotation bug while believing it held the registration's sticky
+session.
+
